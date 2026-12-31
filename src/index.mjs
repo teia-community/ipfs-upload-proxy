@@ -3,7 +3,7 @@ import express from "express";
 import multer from "multer";
 import cors from "cors";
 import { nanoid } from "nanoid";
-import { mkdirSync, existsSync, createReadStream, rmSync } from 'node:fs';
+import { mkdirSync, createReadStream, rm, statfsSync } from 'node:fs';
 import path from "path"
 import { create, globSource } from 'kubo-rpc-client'
 import { randomUUID } from 'node:crypto';
@@ -29,10 +29,12 @@ const storage = multer.diskStorage({
   destination: function (req, file, cb) {
     let path = './data/' + req.dest + '/';
     file.path = path;
-    if (!existsSync(path)) {
+    try {
       mkdirSync(path, { recursive: true });
+      cb(null, path);
+    } catch (err) {
+      cb(err);
     }
-    cb(null, path);
   },
   filename: function (req, file, cb) {
     const safeName = sanitizeUploadPath(file.originalname);
@@ -41,10 +43,12 @@ const storage = multer.diskStorage({
     }
     const parsed = path.parse(safeName);
     const dest = './data/' + req.dest + '/' + parsed.dir;
-    if (!existsSync(dest)) {
+    try {
       mkdirSync(dest, { recursive: true });
+      cb(null, safeName);
+    } catch (err) {
+      cb(err);
     }
-    cb(null, safeName);
   }
 })
 
@@ -52,14 +56,15 @@ const upload = multer({
   storage,
   preservePath: true,
   limits: {
-    fileSize: process.env.FILE_SIZE_LIMIT || 100000000, // 100MB
+    fileSize: Number(process.env.FILE_SIZE_LIMIT) || 100000000, // 100MB, ignored unless it is a number
   },
 });
 
 const handle_error = (res, req, error, status = 500) => {
   const id = nanoid();
   console.error(`ERROR from ${req.hostname}@${req.ip} | ${id} -> ${error}`);
-  res.status(status).send(`${id} | ${error}`);
+  if (res.headersSent) return;
+  res.status(status).type('text').send(`${id} | ${error}`);
 };
 
 const kuboClient = await create({
@@ -100,8 +105,17 @@ if (pinDays > 0) {
   setInterval(run, HOUR);
 }
 
-const preuploadMiddleware = (req, _, next) => {
+mkdirSync('./data', { recursive: true });
+const minFreeBytes = (Number(process.env.MIN_FREE_GB) || 10) * 1e9;
+
+const preuploadMiddleware = (req, res, next) => {
+  const { bavail, bsize } = statfsSync('./data');
+  if (bavail * bsize - (Number(req.headers['content-length']) || 0) < minFreeBytes) {
+    return handle_error(res, req, 'Not enough disk space.', 507);
+  }
   req.dest = randomUUID();
+  // Also runs for failed and aborted uploads
+  res.on('close', () => rm('./data/' + req.dest, { recursive: true, force: true }, () => {}));
   next();
 };
 
@@ -116,8 +130,6 @@ app.post("/single", preuploadMiddleware, upload.single("asset"), async function 
     res.json({ cid: cid.toString() });
   } catch (err) {
     handle_error(res, req, `unexpected error calling /single endpoint: ${err}${err?.cause ? ` (caused by: ${err.cause})` : ''}`);
-  } finally {
-    rmSync("./data/" + req.dest, { recursive: true, force: true })
   }
 });
 
@@ -136,9 +148,11 @@ app.post("/multiple", preuploadMiddleware, upload.array("assets", 2000), async f
     res.json({ cid: cid.toString() });
   } catch (err) {
     handle_error(res, req, `unexpected error calling /multiple endpoint: ${err}${err?.cause ? ` (caused by: ${err.cause})` : ''}`);
-  } finally {
-    rmSync("./data/" + req.dest, { recursive: true, force: true })
   }
+});
+
+app.use((err, req, res, next) => {
+  handle_error(res, req, err, err.code === 'LIMIT_FILE_SIZE' ? 413 : 400);
 });
 
 app.listen(port);
